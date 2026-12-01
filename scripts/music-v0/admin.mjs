@@ -52,8 +52,54 @@ export const SECTIONS_BRIEF = JSON.parse(readFileSync(resolve(RACINE_DEPOT, 'src
 /** Récit client facultatif : source unique partagée avec la page et la migration 029. */
 export const RECIT_BRIEF = JSON.parse(readFileSync(resolve(RACINE_DEPOT, 'src/lib/music/brief-recit.json'), 'utf8'))
 
-const COMMANDES = ['confirmer', 'regenerer', 'revoquer', 'annuler', 'questionnaire', 'brief-modele', 'brief', 'brief-envoyer', 'suivi']
-const USAGE = 'Usage : node scripts/music-v0/admin.mjs <' + COMMANDES.join('|') + '> CRM-XXXXX [référence Wave | motif | fichier]'
+const COMMANDES = ['confirmer', 'regenerer', 'revoquer', 'annuler', 'questionnaire', 'brief-modele', 'brief', 'brief-envoyer', 'suivi', 'recette']
+const USAGE = 'Usage : node scripts/music-v0/admin.mjs <' + COMMANDES.join('|') + '> CRM-XXXXX [référence Wave | motif | fichier]\n' +
+  '        confirmer CRM-XXXXX <référence Wave>                          paiement réel (vérification humaine obligatoire)\n' +
+  '        confirmer CRM-XXXXX --simulation E2E-SIMULATION-<suffixe>     confirmation simulée (commande de recette), sans encaissement\n' +
+  '        recette   CRM-XXXXX <motif>                                   déclare une commande de RECETTE (irréversible ; C2)'
+
+/* ── Confirmation Wave (C1, MUSIC-LAUNCH-03) ──
+   Garde-fous côté Terminal, sans changement SQL :
+   - référence Wave obligatoire (4 à 120 caractères, sans caractère de contrôle) ;
+   - séparation stricte : une référence de simulation n'est acceptée qu'avec --simulation, et --simulation
+     n'accepte qu'une référence E2E-SIMULATION-… ;
+   - statut relu avant toute demande (music_admin_brief_suivi, lecture seule) : seule EN_ATTENTE_PAIEMENT est admise ;
+   - vérification humaine explicite : l'opérateur tape CONFIRMER (paiement réel) ou SIMULATION (simulation) ;
+   - la base reste la protection définitive (verrou de ligne et contrôle du statut dans music_confirmer_paiement).
+   LIMITE : l'unicité d'une référence Wave entre commandes n'est PAS contrôlée ici (aucun accès en lecture aux
+   références ; correction C2, SQL). Le registre reste obligatoire. */
+export const PREFIXE_SIMULATION = 'E2E-SIMULATION-'
+export const MONTANT_FCFA = '29 900 FCFA'
+const RE_SIMULATION = /^E2E-|SIMULATION/i
+
+/** Clé de rapprochement pour le registre : majuscules, sans espaces ni séparateurs. */
+export function cleRegistre(ref) {
+  return String(ref).toUpperCase().replace(/[\s\-_.]/g, '')
+}
+
+/** Contrôle de la référence Wave. Renvoie { ok: true, ref } ou { ok: false, motif }. */
+export function verifierRefWave(brute, simulation) {
+  const ref = typeof brute === 'string' ? brute.trim() : ''
+  if (!ref) return { ok: false, motif: 'référence Wave obligatoire' }
+  if (/[\u0000-\u001f\u007f]/.test(ref)) return { ok: false, motif: 'référence Wave invalide (caractère de contrôle)' }
+  if (ref.length < 4 || ref.length > 120) return { ok: false, motif: 'référence Wave invalide (4 à 120 caractères)' }
+  if (simulation) {
+    if (!ref.toUpperCase().startsWith(PREFIXE_SIMULATION) || ref.length <= PREFIXE_SIMULATION.length) {
+      return { ok: false, motif: 'une simulation exige une référence ' + PREFIXE_SIMULATION + '<suffixe>' }
+    }
+  } else if (RE_SIMULATION.test(ref)) {
+    return { ok: false, motif: 'référence de simulation refusée pour un paiement réel (utiliser --simulation)' }
+  }
+  return { ok: true, ref }
+}
+
+/** Question posée à l'opérateur ; null si aucun terminal interactif (refus). */
+async function demanderTerminal(question) {
+  if (!process.stdin.isTTY) return null
+  const { createInterface } = await import('node:readline/promises')
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  try { return await rl.question(question) } finally { rl.close() }
+}
 
 /** Jeton de lien privé : `octets` aléatoires cryptographiques, base64url. */
 export function genererJeton(source = randomBytes) {
@@ -237,7 +283,14 @@ export function cheminHorsDepot(chemin, racine = RACINE_DEPOT) {
 }
 
 export function afficherSuivi(s) {
-  const l = ['Suivi ' + s.reference + ' — statut : ' + s.statut]
+  const l = ['Suivi ' + s.reference + ' — statut : ' + s.statut + (s.nature === 'recette' ? '  *** COMMANDE DE RECETTE — NON COMMERCIALE ***' : '')]
+  if (s.nature !== undefined) {
+    l.push('Nature                  : ' + s.nature + (s.paiement_nature ? ' — paiement ' + (s.paiement_nature === 'simule' ? 'SIMULÉ (aucun encaissement)' : 'réel') : ''))
+    if (s.vente_reelle !== undefined) l.push('Vente réelle            : ' + (s.vente_reelle ? 'OUI' : 'NON (aucun chiffre d\'affaires, aucune livraison commerciale, aucun remboursement)'))
+    if (s.encaissement_ouvert !== undefined) l.push('Encaissement réel       : ' + (s.encaissement_ouvert ? 'OUVERT' : 'FERMÉ'))
+    if (s.ref_wave_cle) l.push('Référence Wave (clé)    : ' + s.ref_wave_cle)
+    l.push('CGV acceptées           : ' + (s.cgv_version ? s.cgv_version + ' — ' + dateLisible(s.cgv_acceptee_le) : 'non enregistrées (commande antérieure à C2)'))
+  }
   l.push('Paiement confirmé       : ' + dateLisible(s.paye_le))
   l.push('Questionnaire reçu      : ' + dateLisible(s.questionnaire_envoye_le))
   const b = s.brief
@@ -279,6 +332,7 @@ export function afficherSuivi(s) {
 export async function executer(args, {
   rpc, afficher, source = randomBytes, base = BASE_PAR_DEFAUT, racine = RACINE_DEPOT,
   fichiers = { lire: (c) => readFileSync(c, 'utf8'), ecrire: (c, t) => writeFileSync(c, t, { encoding: 'utf8', flag: 'wx', mode: 0o600 }), existe: existsSync },
+  demander = demanderTerminal,
 }) {
   const [commande, reference, ...reste] = args
   if (!COMMANDES.includes(commande) || !RE_REFERENCE.test(reference ?? '')) {
@@ -335,6 +389,23 @@ export async function executer(args, {
     afficher(construireLienResume(base, jeton))
     return 0
   }
+  // ── C2 : déclarer une commande de recette (migration NNN requise) ──
+  if (commande === 'recette') {
+    const motif = reste.join(' ').trim()
+    if (!motif) { afficher('Indiquez le motif : recette ' + reference + ' <motif>'); return 2 }
+    const s = await appeler('music_admin_brief_suivi', { p_reference: reference })
+    if (!s) return 1
+    if (s.nature === undefined) { afficher('Refusé : base non migrée (C2) — la nature des commandes est inconnue.'); return 1 }
+    if (s.nature !== 'commerciale' || s.statut !== 'EN_ATTENTE_PAIEMENT') {
+      afficher('Refusé : seule une commande commerciale EN_ATTENTE_PAIEMENT peut devenir une recette (statut ' + s.statut + ', nature ' + s.nature + ').'); return 1
+    }
+    const r0 = await demander('RECETTE — ' + reference + " deviendra une commande de RECETTE, définitivement : jamais du chiffre d'affaires, jamais un paiement réel, jamais une livraison réelle. Tapez RECETTE pour continuer : ")
+    if ((r0 ?? '').trim() !== 'RECETTE') { afficher('Annulé : aucune modification.'); return 1 }
+    const r = await appeler('music_marquer_recette', { p_reference: reference, p_motif: motif })
+    if (!r) return 1
+    afficher('Commande de RECETTE — ' + reference + ' (journalisé). Confirmation possible uniquement avec --simulation.')
+    return 0
+  }
   if (commande === 'suivi') {
     const s = await appeler('music_admin_brief_suivi', { p_reference: reference })
     if (!s) return 1
@@ -344,11 +415,43 @@ export async function executer(args, {
 
   // ── Paiement et lien (LOT 1) ──
   let jeton = null
-  let nom, params
+  let nom, params, simulation = false
   if (commande === 'confirmer') {
+    simulation = reste.includes('--simulation')
+    const v = verifierRefWave(reste.filter((x) => x !== '--simulation').join(' '), simulation)
+    if (!v.ok) { afficher('Refusé : ' + v.motif + '. Aucune confirmation envoyée.'); return 2 }
+    // Statut relu AVANT toute demande à l'opérateur (lecture seule) : aucune confirmation répétée ou incohérente.
+    const s = await appeler('music_admin_brief_suivi', { p_reference: reference })
+    if (!s) return 1
+    if (s.statut !== 'EN_ATTENTE_PAIEMENT') {
+      afficher('Refusé : la commande ' + reference + ' est au statut ' + s.statut + ' (seule EN_ATTENTE_PAIEMENT peut être confirmée). Aucune confirmation envoyée.')
+      return 1
+    }
+    // C2 : séparation recette / commerce selon la nature enregistrée en base.
+    if (simulation && s.nature !== 'recette') {
+      afficher('Refusé : ' + reference + " n'est pas une commande de recette (" + (s.nature ?? 'base non migrée') + "). Déclarer d'abord : recette " + reference + ' <motif>. Aucune confirmation envoyée.')
+      return 1
+    }
+    if (!simulation && s.encaissement_ouvert === false) {
+      afficher('Refusé : encaissement réel FERMÉ (barrière en base, ouverture sur décision du QG APP uniquement). Aucune confirmation envoyée.')
+      return 1
+    }
+    if (!simulation && s.nature !== undefined && s.nature !== 'commerciale') {
+      afficher('Refusé : ' + reference + ' est une commande de RECETTE : aucun paiement réel possible. Aucune confirmation envoyée.')
+      return 1
+    }
+    const attendu = simulation ? 'SIMULATION' : 'CONFIRMER'
+    const question = simulation
+      ? 'SIMULATION — ' + reference + ', référence « ' + v.ref + ' ». Aucun paiement réel, aucune preuve d\'encaissement. Tapez SIMULATION pour continuer : '
+      : 'PAIEMENT RÉEL — ' + reference + ', référence Wave « ' + v.ref + ' » (registre : ' + cleRegistre(v.ref) + ').\n' +
+        'Vérifié DANS L\'APPLICATION WAVE : paiement reçu, montant exact ' + MONTANT_FCFA + ', date postérieure à la commande,\n' +
+        'et référence ABSENTE du registre ? Tapez CONFIRMER pour continuer : '
+    const reponse = await demander(question)
+    if ((reponse ?? '').trim() !== attendu) { afficher('Annulé : vérification humaine non confirmée. Aucune confirmation envoyée.'); return 1 }
     jeton = genererJeton(source)
     nom = 'music_confirmer_paiement'
-    params = { p_reference: reference, p_ref_wave: reste.join(' ') || null, p_empreinte: empreinte(jeton) }
+    params = { p_reference: reference, p_ref_wave: v.ref, p_empreinte: empreinte(jeton) }
+    if (simulation) params.p_simulation = true // C2 ; un paiement réel garde 3 paramètres (compatible avant et après la migration)
   } else if (commande === 'regenerer') {
     jeton = genererJeton(source)
     nom = 'music_regenerer_lien_questionnaire'
@@ -366,13 +469,23 @@ export async function executer(args, {
   if (data && data.error) { afficher('Refusé : ' + data.error + (data.statut ? ' (statut actuel : ' + data.statut + ')' : '')); return 1 }
 
   if (jeton) {
-    afficher((commande === 'confirmer' ? 'Paiement confirmé — ' : 'Nouveau lien — ') + reference + ' (l\'ancien lien éventuel ne fonctionne plus).')
+    if (commande === 'confirmer' && simulation) {
+      afficher('Confirmation SIMULÉE — ' + reference + ' (référence ' + params.p_ref_wave + ' ; aucun encaissement, aucune preuve de paiement). L\'ancien lien éventuel ne fonctionne plus.')
+    } else if (commande === 'confirmer') {
+      afficher('Paiement confirmé — ' + reference + ' (l\'ancien lien éventuel ne fonctionne plus). Inscrire IMMÉDIATEMENT au registre la référence Wave (clé ' + cleRegistre(params.p_ref_wave) + ').')
+    } else {
+      afficher('Nouveau lien — ' + reference + ' (l\'ancien lien éventuel ne fonctionne plus).')
+    }
     afficher('Lien privé du questionnaire (affiché une seule fois, valable jusqu\'au ' + data.expire_le + ') :')
     afficher(construireLien(base, jeton))
   } else if (commande === 'revoquer') {
     afficher('Lien révoqué — ' + reference + '.')
   } else {
     afficher('Commande annulée — ' + reference + '.')
+    // Règle centrale M1 : seul un paiement réel d'une commande commerciale ouvre un remboursement (CGV art. 10).
+    const s = await appeler('music_admin_brief_suivi', { p_reference: reference })
+    if (s && s.vente_reelle === true) afficher('Vente réelle : remboursement à traiter selon les CGV (art. 10) et la procédure opérateur.')
+    else if (s && s.vente_reelle === false) afficher('Aucun remboursement : commande non encaissée (recette, paiement simulé ou non payée).')
   }
   return 0
 }
