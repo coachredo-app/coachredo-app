@@ -32,6 +32,8 @@ const valide = {
   occasion: 'Fête des pères',
   date_souhaitee: '2026-10-23',
   site_web: '',
+  cgv_acceptee: true,
+  cgv_version: 'cgv-music-v0-2026-10',
 }
 const avec = (m: Record<string, unknown>) => ({ ...valide, ...m });
 
@@ -65,6 +67,13 @@ const avec = (m: Record<string, unknown>) => ({ ...valide, ...m });
     ['date mal formée', { date_souhaitee: '23/10/2026' }],
     ['date trop lointaine', { date_souhaitee: '2031-01-01' }],
     ['prénom non textuel', { prenom: 42 }],
+    ['C2 CGV : acceptation absente', { cgv_acceptee: undefined }],
+    ['C2 CGV : acceptation false', { cgv_acceptee: false }],
+    ['C2 CGV : acceptation « true » en texte', { cgv_acceptee: 'true' }],
+    ['C2 CGV : acceptation 1', { cgv_acceptee: 1 }],
+    ['C2 CGV : version absente', { cgv_version: undefined }],
+    ['C2 CGV : version différente', { cgv_version: 'cgv-music-v0-2026-09' }],
+    ['C2 CGV : version avec espaces', { cgv_version: ' cgv-music-v0-2026-10 ' }],
   ]
   for (const [nom, m] of casInvalides) {
     const r2 = validerCommande(avec(m), MAINTENANT)
@@ -73,6 +82,7 @@ const avec = (m: Record<string, unknown>) => ({ ...valide, ...m });
   ok('refus : corps non objet', !validerCommande('x', MAINTENANT).ok && !validerCommande([valide], MAINTENANT).ok && !validerCommande(null, MAINTENANT).ok)
   const pot = validerCommande(avec({ site_web: 'http://spam.example' }), MAINTENANT)
   ok('honeypot rempli → refusé (raison HONEYPOT)', !pot.ok && pot.raison === 'HONEYPOT')
+  ok('C2 CGV : commande valide porte cgvVersion = CGV_VERSION', r.ok && r.commande.cgvVersion === 'cgv-music-v0-2026-10')
   ok('listes : 13 relations et 13 occasions (identiques à la landing)', RELATIONS.length === 13 && OCCASIONS.length === 13)
 }
 
@@ -139,6 +149,9 @@ async function scenarios() {
   ok('JSON invalide : 400', r.statut === 400)
   r = await traiterCreationCommande({ ...base, corps: JSON.stringify(avec({ email: 'faux' })) }, deps(rpcIdempotente))
   ok('donnée invalide : 400 générique, RPC non appelée', r.statut === 400 && JSON.stringify(r.corps) === '{"error":"DONNEES_INVALIDES"}' && appels.length === avant)
+  r = await traiterCreationCommande({ ...base, corps: JSON.stringify(avec({ site_web: 'spam' })) }, deps(rpcIdempotente))
+  r = await traiterCreationCommande({ ...base, corps: JSON.stringify(avec({ cgv_acceptee: undefined, cgv_version: undefined })) }, deps(rpcIdempotente))
+  ok('C2 contournement fermé : appel direct sans acceptation des CGV → 400, RPC non appelée', r.statut === 400 && JSON.stringify(r.corps) === '{"error":"DONNEES_INVALIDES"}' && appels.length === avant)
   r = await traiterCreationCommande({ ...base, corps: JSON.stringify(avec({ site_web: 'spam' })) }, deps(rpcIdempotente))
   ok('honeypot : 400 identique à une donnée invalide, RPC non appelée', r.statut === 400 && JSON.stringify(r.corps) === '{"error":"DONNEES_INVALIDES"}' && appels.length === avant)
 

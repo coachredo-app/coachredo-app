@@ -5,6 +5,11 @@
 // revérifiées par les contraintes SQL de la migration 020 (défense en
 // profondeur). Les listes doivent rester identiques à celles du
 // mini-formulaire de la landing (coachredo-vitrine).
+//
+// C2 (MUSIC-LAUNCH-04) : l'acceptation des CGV est exigée côté serveur (cgv_acceptee === true et
+// cgv_version === CGV_VERSION) ; la version est transmise à la RPC, qui l'horodate et la conserve.
+
+import { CGV_VERSION } from './legal'
 
 export const RELATIONS = [
   'Ma mère', 'Mon père', 'Mon épouse', 'Mon mari', 'Mon/ma partenaire', 'Mon fils', 'Ma fille',
@@ -31,6 +36,7 @@ export interface CommandeValidee {
   beneficiairePrenom: string
   occasion: string
   dateSouhaitee: string | null // AAAA-MM-JJ, null = « Pas de date précise »
+  cgvVersion: string // version des CGV acceptées (= CGV_VERSION), horodatée par la base
 }
 
 export type ResultatValidation =
@@ -72,6 +78,9 @@ export function validerCommande(corps: unknown, maintenant: Date = new Date()): 
 
   const invalide = { ok: false as const, raison: 'DONNEES_INVALIDES' as const }
 
+  // CGV : acceptation explicite obligatoire, version exacte des CGV publiées (aucune autre valeur acceptée).
+  if (c.cgv_acceptee !== true || c.cgv_version !== CGV_VERSION) return invalide
+
   const cle = typeof c.cle_idempotence === 'string' && RE_UUID.test(c.cle_idempotence) ? c.cle_idempotence.toLowerCase() : null
   const prenom = texte(c.prenom, 1, 60)
   const emailBrut = texte(c.email, 3, 254)
@@ -95,6 +104,6 @@ export function validerCommande(corps: unknown, maintenant: Date = new Date()): 
 
   return {
     ok: true,
-    commande: { cleIdempotence: cle, prenom, email, whatsapp, relation, relationAutre, beneficiairePrenom: beneficiaire, occasion, dateSouhaitee },
+    commande: { cleIdempotence: cle, prenom, email, whatsapp, relation, relationAutre, beneficiairePrenom: beneficiaire, occasion, dateSouhaitee, cgvVersion: CGV_VERSION },
   }
 }

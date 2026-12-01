@@ -21,6 +21,7 @@ export async function creerCommandeMusic(c: CommandeValidee): Promise<ResultatRp
     p_beneficiaire_prenom: c.beneficiairePrenom,
     p_occasion: c.occasion,
     p_date_souhaitee: c.dateSouhaitee,
+    p_cgv_version: c.cgvVersion, // C2 (MUSIC-LAUNCH-04) : exige la migration NNN déployée AVANT cette version
   })
   if (error) return { erreur: 'RPC_' + (error.code ?? 'INCONNUE') }
 
