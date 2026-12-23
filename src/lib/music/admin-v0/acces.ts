@@ -11,12 +11,18 @@
 // Arrêt d'urgence : MUSIC_ADMIN_WEB_ENABLED (absente ou ≠ « true » → 404).
 
 import { createClient, createServiceClient } from '@/lib/supabase/server'
-import { creerBranchement, type AccesDemande, type RefusAcces } from '@/lib/music/admin/branchement'
+import type { AccesDemande, RefusAcces } from '@/lib/music/admin/branchement'
+import { creerBranchementAvecB1 } from '@/lib/music/admin/brancherAvecB1'
 import { journalServeur } from './journal'
 import type { Contexte } from './operations'
 import type { ClientRpc } from './types'
 
-const branchement = creerBranchement({
+// B1 (mission QG APP-ADMIN-B1-P3-N7-01, 23/12) : défense en profondeur sur
+// auth.sessions.aal/not_after, en base — raccordée ICI, au point d'entrée réel
+// de toute action/consultation Music Admin, pour qu'aucun appel ne puisse la
+// contourner. `creerBranchementAvecB1` n'autorise jamais rien que la garde P3
+// existante (`branchement.ts`, inchangée) n'ait déjà autorisé — voir ce fichier.
+const branchement = creerBranchementAvecB1({
   env: process.env,
   lireJeton: async () => {
     // Jeton lu dans le cookie de session ; il n'est PAS considéré comme vérifié :

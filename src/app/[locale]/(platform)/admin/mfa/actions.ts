@@ -20,9 +20,12 @@
 // son message — uniquement un libellé générique, fixe, indépendant de
 // la cause technique réelle.
 
+import { headers } from 'next/headers'
 import { requireAdminAuthentifie } from '@/lib/admin'
 import { createServiceClient } from '@/lib/supabase/server'
 import { creerLimiteTotp } from '@/lib/music/admin/limiteTotp'
+import { adresseClient } from '@/lib/music/limiteDebit'
+import { LIMITE_MFA_IP, FENETRE_MFA_IP_S, cleMfaIp } from '@/lib/music/limiteDebitMfa'
 
 const MESSAGE_GENERIQUE = 'Une erreur est survenue. Réessaie, ou reconnecte-toi si le problème persiste.'
 
@@ -99,7 +102,9 @@ export async function verifierCodeTotpAction(factorId: string, code: string): Pr
   }
 
   // N7 (ADMIN-02) : limitation des tentatives AVANT tout envoi du code à Supabase Auth.
-  const limite = await creerLimiteTotp(async (nom, params) => await createServiceClient().rpc(nom, params))(garde.adminUserId)
+  // Plafonds par administrateur INCHANGÉS (5/15 min, 50/24 h — limiteTotp.ts, non modifié).
+  const appelerRpc = async (nom: string, params: Record<string, unknown>) => await createServiceClient().rpc(nom, params)
+  const limite = await creerLimiteTotp(appelerRpc)(garde.adminUserId)
   if (!limite.autorise) {
     const minutes = limite.reessayerDansS ? Math.ceil(limite.reessayerDansS / 60) : null
     return {
@@ -108,6 +113,15 @@ export async function verifierCodeTotpAction(factorId: string, code: string): Pr
         ? `Trop de tentatives. Réessaie dans ${minutes} minute${minutes > 1 ? 's' : ''}.`
         : 'Vérification momentanément indisponible. Réessaie plus tard.',
     }
+  }
+
+  // N7 — couche complémentaire PAR IP (mission QG APP-ADMIN-B1-P3-N7-01, additive
+  // uniquement, ne remplace jamais le plafond par administrateur ci-dessus).
+  const adresse = adresseClient(await headers())
+  const limiteIp = await appelerRpc('music_limite_debit_verifier', { p_adresse: cleMfaIp(adresse), p_limite: LIMITE_MFA_IP, p_fenetre_s: FENETRE_MFA_IP_S })
+  const dIp = limiteIp.data as { autorise?: unknown } | null
+  if (limiteIp.error || !dIp || dIp.autorise !== true) {
+    return { ok: false, erreur: 'Vérification momentanément indisponible. Réessaie plus tard.' }
   }
 
   const { error } = await garde.supabase.auth.mfa.challengeAndVerify({ factorId, code })

@@ -30,11 +30,20 @@ const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url')
 const json = (o: unknown, statut = 200, entetes: Record<string, string> = {}) =>
   new Response(JSON.stringify(o), { status: statut, headers: { 'content-type': 'application/json', ...entetes } })
 
-const paire = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])) as CryptoKeyPair
-const publique = (await crypto.subtle.exportKey('jwk', paire.publicKey)) as JsonWebKey
-const JWKS = { keys: [{ kty: 'EC', crv: 'P-256', x: publique.x, y: publique.y, kid: 'cle-1', alg: 'ES256', use: 'sig', key_ops: ['verify'] }] }
+// Initialisation paresseuse (pas de top-level await — incompatible avec la sortie CJS
+// produite par certains invocateurs de ce fichier ; correction d'invocation, mission
+// QG APP-ADMIN-B1-P3-N7-01 du 23/12, aucun changement de comportement du test).
+let paire: CryptoKeyPair
+let JWKS: { keys: Array<Record<string, unknown>> }
+async function initCle() {
+  if (JWKS) return
+  paire = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])) as CryptoKeyPair
+  const publique = (await crypto.subtle.exportKey('jwk', paire.publicKey)) as JsonWebKey
+  JWKS = { keys: [{ kty: 'EC', crv: 'P-256', x: publique.x, y: publique.y, kid: 'cle-1', alg: 'ES256', use: 'sig', key_ops: ['verify'] }] }
+}
 
 async function jeton(o: { sub?: string; aal?: string; ageTotp?: number | null } = {}) {
+  await initCle()
   const entete = b64({ alg: 'ES256', typ: 'JWT', kid: 'cle-1' })
   const amr = o.ageTotp === null ? [{ method: 'otp', timestamp: T0 - 600 }] : [{ method: 'otp', timestamp: T0 - 600 }, { method: 'totp', timestamp: T0 - (o.ageTotp ?? 60) }]
   const contenu = b64({
