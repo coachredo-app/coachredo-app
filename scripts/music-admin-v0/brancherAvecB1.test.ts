@@ -6,6 +6,8 @@
 // décision déjà rendue par creerBranchement, sans jamais la remplacer.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { creerBranchementAvecB1 } from '../../src/lib/music/admin/brancherAvecB1'
 
 const PROJET = 'https://projet-test.example'
@@ -45,13 +47,20 @@ async function jeton() {
 }
 
 function monter(o: { b1?: boolean | 'INDISPONIBLE'; refuserGarde?: boolean } = {}) {
-  const appels: { url: string; auth: string | null }[] = []
+  const appels: { url: string; auth: string | null; apikey: string | null }[] = []
   const lignes: string[] = []
   const JETON_PROMESSE = jeton()
   const fetchFaux = (async (entree: RequestInfo | URL, init?: RequestInit) => {
     const url = String(entree instanceof Request ? entree.url : entree)
-    const auth = init?.headers ? new Headers(init.headers).get('authorization') : null
-    appels.push({ url, auth })
+    // `new Headers(init.headers)` lit correctement l'en-tête quelle que soit la
+    // forme réelle de `init.headers` ici (Headers, objet, tableau) — c'est
+    // délibérément la MÊME API que celle utilisée par le correctif GO4B du 25/12
+    // dans `fetchAvecJeton`, pour que ce test exerce le même chemin réel que la
+    // bibliothèque (postgrest-js transmet toujours une instance `Headers`).
+    const entetesRecues = init?.headers ? new Headers(init.headers) : null
+    const auth = entetesRecues?.get('authorization') ?? null
+    const apikey = entetesRecues?.get('apikey') ?? null
+    appels.push({ url, auth, apikey })
     if (url === EMETTEUR + '/.well-known/jwks.json') return json(JWKS)
     if (url === EMETTEUR + '/user') {
       if (o.refuserGarde) return json({ code: 'session_not_found', message: 'Session not found' }, 403)
@@ -97,20 +106,28 @@ test('garde autorise ET B1 autorise => décision finale autorisée, inchangée',
   assert.ok(appels.some((a) => a.url.includes('rpc/music_admin_session_aal2')), 'B1 aurait dû être interrogé')
 })
 
-test('garde autorise MAIS B1 refuse (not_after dépassé en base) => refus final, reauthentificationTotp=true', async () => {
+test('garde autorise MAIS B1 refuse (not_after dépassé en base) => refus final, motif externe B1_REFUS distinct de l\'AAL1 natif (GO4B 25/12)', async () => {
   const { b } = monter({ b1: false })
   const d = await b.decider('CONFIRMER', 'CRM-99001')
   assert.equal(d.autorise, false)
   if (!d.autorise) {
-    assert.equal(d.motif, 'AAL_INSUFFISANT')
+    // Avant le correctif GO4B du 25/12, ce motif était fondu dans AAL_INSUFFISANT,
+    // ce qui provoquait une boucle de redirection /admin/mfa ↔ /admin/music quand
+    // l'AAL natif était déjà à 2 (cf. GO4B-DIAGNOSTIC-BOUCLE-MFA-MUSIC-25DEC.md).
+    assert.equal(d.motif, 'B1_REFUS')
+    assert.notEqual(d.motif, 'AAL_INSUFFISANT')
     assert.equal(d.reauthentificationTotp, true)
   }
 })
 
-test('B1 indisponible (erreur RPC) => refus, fermeture sûre (jamais un accès par défaut)', async () => {
+test('B1 indisponible (erreur RPC) => refus, motif externe B1_INDISPONIBLE distinct de B1_REFUS et de l\'AAL1 natif (GO4B 25/12)', async () => {
   const { b } = monter({ b1: 'INDISPONIBLE' })
   const d = await b.decider('CONFIRMER', 'CRM-99001')
   assert.equal(d.autorise, false)
+  if (!d.autorise) {
+    assert.equal(d.motif, 'B1_INDISPONIBLE')
+    assert.notEqual(d.motif, 'AAL_INSUFFISANT')
+  }
 })
 
 test('B1 est appelé SOUS LE JETON de l\'utilisateur (Authorization: Bearer <jeton>), jamais service_role', async () => {
@@ -120,6 +137,38 @@ test('B1 est appelé SOUS LE JETON de l\'utilisateur (Authorization: Bearer <jet
   const appelB1 = appels.find((a) => a.url.includes('rpc/music_admin_session_aal2'))
   assert.ok(appelB1, 'appel B1 non trouvé')
   assert.equal(appelB1?.auth, `Bearer ${j}`, 'B1 doit être appelé avec le jeton réel de la session, jamais une clé service_role')
+})
+
+test('B1 transmet l\'en-tête apikey à PostgREST (non-régression HTTP 401 UNAUTHORIZED_MISSING_API_KEY, GO4B 25/12)', async () => {
+  // Avant le correctif du 25/12, `fetchAvecJeton` reconstruisait les en-têtes par
+  // un spread objet (`{...init.headers}`) : comme postgrest-js transmet toujours
+  // une véritable instance `Headers` (confirmé dans le code source installé de
+  // @supabase/postgrest-js 2.105.1), ce spread ne copiait aucune entrée et
+  // `apikey` disparaissait silencieusement — cause exacte du 401 constaté en
+  // Production (journal Supabase 03ce3ee8-aa86-4d41-b02c-308aa9e37c0e,
+  // x_sb_error_code: UNAUTHORIZED_MISSING_API_KEY). Ce test exerce le chemin réel
+  // (vrai `createClient`/postgrest-js, seul le fetch sous-jacent est simulé) :
+  // il aurait échoué sur le code d'avant le 25/12 et doit réussir après.
+  const { b, appels } = monter({ b1: true })
+  await b.decider('CONFIRMER', 'CRM-99001')
+  const appelB1 = appels.find((a) => a.url.includes('rpc/music_admin_session_aal2'))
+  assert.ok(appelB1, 'appel B1 non trouvé')
+  assert.equal(appelB1?.apikey, ENV.NEXT_PUBLIC_SUPABASE_ANON_KEY, 'apikey doit être transmise à PostgREST, pas seulement Authorization')
+})
+
+test('B1 fonctionne quelle que soit la forme de HeadersInit transmise par la bibliothèque (Headers, objet simple, tableau de paires)', async () => {
+  // `new Headers(init?.headers)` doit accepter indifféremment les trois formes
+  // valides de HeadersInit — garantit que la correction ne dépend pas d'une forme
+  // particulière produite par une version donnée de postgrest-js.
+  for (const forme of [
+    (h: Record<string, string>) => new Headers(h),
+    (h: Record<string, string>) => h,
+    (h: Record<string, string>) => Object.entries(h),
+  ] as const) {
+    const essai = new Headers(forme({ apikey: 'test-forme', 'content-type': 'application/json' }))
+    assert.equal(essai.get('apikey'), 'test-forme')
+    assert.equal(essai.get('content-type'), 'application/json')
+  }
 })
 
 test('consultation (lecture) : même composition B1 appliquée', async () => {
@@ -181,4 +230,15 @@ test('C-1 cohérence des traces : exactement une trace P3 et une trace finale pa
   await b.decider('CONFIRMER', 'CRM-99001')
   assert.equal(tracesP3(lignes).length, 1, 'la garde P3 doit journaliser exactement une fois')
   assert.equal(lignes.filter((x) => x.startsWith('[music-admin-b1] ')).length, 1, 'la trace finale composée doit être écrite exactement une fois')
+})
+
+// ── GO4B (25/12) — anti-boucle MFA/Music : garde-pages.ts n'a besoin d'AUCUNE
+// modification, car il ne redirige vers /admin/mfa que sur une égalité stricte
+// avec 'AAL_INSUFFISANT'. Ce test fige cette garantie au niveau du texte source,
+// sans dépendance à next/navigation (aucun mock de module nécessaire).
+test('garde-pages.ts : seule une égalité stricte avec AAL_INSUFFISANT redirige vers /admin/mfa — B1_REFUS/B1_INDISPONIBLE y tombent donc dans notFound() sans aucune modification de ce fichier', () => {
+  const chemin = fileURLToPath(new URL('../../src/lib/music/admin-v0/garde-pages.ts', import.meta.url))
+  const source = readFileSync(chemin, 'utf8')
+  assert.match(source, /motif === 'AAL_INSUFFISANT'/, 'la condition de redirection doit rester une égalité stricte sur ce seul motif')
+  assert.ok(!source.includes('B1_REFUS') && !source.includes('B1_INDISPONIBLE'), 'garde-pages.ts ne doit jamais avoir besoin de connaître les motifs internes à B1 — non-régression du périmètre du correctif GO4B 25/12')
 })

@@ -21,7 +21,17 @@ import { creerVerificateurJwt } from './garde/verificationJwt'
 
 export type AccesDemande = ActionSensible | typeof ACTION_LECTURE
 
-export type RefusAcces = { autorise: false; motif: MotifRefus | 'MODULE_INACTIF'; reauthentificationTotp: boolean }
+// B1_REFUS / B1_INDISPONIBLE (GO4B 25/12) : motifs externes distincts de l'AAL1
+// natif (`AAL_INSUFFISANT`, défini dans `garde/contrat.ts`, inchangé) — un échec
+// B1 constaté alors que P3 a déjà confirmé aal2 ne doit jamais être confondu avec
+// « session réellement non aal2 », pour ne pas rediriger à tort vers /admin/mfa
+// (cf. garde-pages.ts, inchangé — ces motifs y tombent déjà dans la branche
+// notFound() existante pour « tout autre motif »).
+export type RefusAcces = {
+  autorise: false
+  motif: MotifRefus | 'MODULE_INACTIF' | 'B1_REFUS' | 'B1_INDISPONIBLE'
+  reauthentificationTotp: boolean
+}
 export type DecisionAcces = { autorise: true; idDecision: string; ageTotpS: number } | RefusAcces
 
 export type OptionsBranchement = Readonly<{

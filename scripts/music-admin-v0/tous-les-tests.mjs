@@ -38,5 +38,24 @@ for (const fichier of ['src/lib/admin.test.ts', 'src/app/[locale]/(platform)/adm
     console.error(`ÉCHEC : ${fichier} (code ${r.status})`)
   }
 }
+// GO4B (25/12) — garde de consultation (exigerConsultation/garde-pages.ts) contre B1 :
+// AAL_INSUFFISANT/B1_REFUS/B1_INDISPONIBLE/AUTORISE + non-divulgation. Chaque fichier
+// DOIT tourner dans SON PROPRE processus (limite documentée de `mock.module` une fois
+// `garde-pages.ts` déjà importé dans un processus — cf. aide.ts) ; `--test` (lanceur
+// natif) exécute un seul fichier par appel et renvoie un code non nul sur tout échec.
+const DOSSIER_GO4B = join(RACINE, 'scripts/music-admin-v0/exigerConsultation-go4b')
+for (const fichier of ['aalInsuffisant.test.ts', 'b1Refus.test.ts', 'b1Indisponible.test.ts', 'autorise.test.ts', 'nonDivulgation.test.ts']) {
+  const r = spawnSync(
+    process.execPath,
+    ['--no-warnings', '--experimental-test-module-mocks', '--import', join(ICI, 'enregistrer-resolveur.mjs'), '--test', join(DOSSIER_GO4B, fichier)],
+    { cwd: RACINE, encoding: 'utf8' },
+  )
+  process.stdout.write(r.stdout ?? '')
+  process.stderr.write(r.stderr ?? '')
+  if (r.status !== 0) {
+    echec = true
+    console.error(`ÉCHEC : exigerConsultation-go4b/${fichier} (code ${r.status})`)
+  }
+}
 console.log(echec ? 'music-admin : ÉCHEC' : 'music-admin : TOUS LES TESTS PASS')
 process.exitCode = echec ? 1 : 0

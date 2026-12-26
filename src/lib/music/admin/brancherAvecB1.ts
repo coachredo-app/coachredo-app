@@ -32,9 +32,10 @@ import { createClient } from '@supabase/supabase-js'
 import { creerBranchement, type AccesDemande, type DecisionAcces, type OptionsBranchement } from './branchement'
 
 /** C-2 — diagnostic interne B1, plus précis qu'un simple booléen, sans toucher au
- *  contrat `garde/` ni à l'interface publique `DecisionAcces` (le motif renvoyé à
- *  l'appelant reste `AAL_INSUFFISANT`, déjà existant). Sert uniquement à distinguer,
- *  dans la trace finale, un refus constaté en base d'une indisponibilité technique. */
+ *  contrat `garde/` (le motif externe distingue REFUS/INDISPONIBLE depuis GO4B
+ *  25/12 — voir `decider()` ci-dessous ; avant cette date, les deux étaient fondus
+ *  dans `AAL_INSUFFISANT` côté appelant, cause de la boucle /admin/mfa↔/admin/music
+ *  documentée le 25/12). Sert aussi à la trace finale. */
 type DiagnosticB1 = { etat: 'AUTORISE' } | { etat: 'REFUS' } | { etat: 'INDISPONIBLE' }
 
 async function diagnostiquerB1(options: OptionsBranchement, jeton: string): Promise<DiagnosticB1> {
@@ -43,8 +44,17 @@ async function diagnostiquerB1(options: OptionsBranchement, jeton: string): Prom
     const cleAnon = options.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? ''
     if (!urlProjet || !cleAnon) return { etat: 'INDISPONIBLE' }
     const fetchBase = options.fetch ?? fetch
-    const fetchAvecJeton: typeof fetch = (entree, init) =>
-      fetchBase(entree, { ...(init ?? {}), headers: { ...(init?.headers ?? {}), Authorization: `Bearer ${jeton}` } })
+    const fetchAvecJeton: typeof fetch = (entree, init) => {
+      // `init.headers` peut être une instance `Headers` (cas réel avec postgrest-js,
+      // confirmé 25/12 — HTTP 401 UNAUTHORIZED_MISSING_API_KEY en Production) : un
+      // spread objet (`{...headers}`) ne copie pas ses entrées et perdrait
+      // silencieusement `apikey` et tout autre en-tête déjà posé. `new Headers(...)`
+      // copie correctement toute forme reçue (Headers, objet simple, tableau de
+      // paires), quel que soit l'appelant.
+      const entetes = new Headers(init?.headers)
+      entetes.set('Authorization', `Bearer ${jeton}`)
+      return fetchBase(entree, { ...(init ?? {}), headers: entetes })
+    }
     const client = createClient(urlProjet, cleAnon, {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
       global: { fetch: fetchAvecJeton },
@@ -128,9 +138,14 @@ export function creerBranchementAvecB1(options: OptionsBranchement) {
     if (diagnostic.etat !== 'AUTORISE') {
       const motifFinal = diagnostic.etat === 'INDISPONIBLE' ? 'B1_INDISPONIBLE' : 'B1_REFUS'
       await journaliserSansLever({ idDecisionP3: d.idDecision, decisionP3: 'AUTORISE', decisionFinale: 'REFUSE', motifFinal })
-      // Motif renvoyé à l'appelant inchangé (AAL_INSUFFISANT, déjà existant dans le
-      // contrat `garde/`) — seule la trace interne distingue REFUS vs INDISPONIBLE.
-      return { autorise: false, motif: 'AAL_INSUFFISANT', reauthentificationTotp: true }
+      // Motif externe désormais identique au motif interne déjà journalisé (GO4B
+      // 25/12) : évite la confusion avec un AAL1 natif réel (`AAL_INSUFFISANT`,
+      // garde/contrat.ts, inchangé) — sans quoi `garde-pages.ts` redirigerait à tort
+      // vers /admin/mfa, qui y verrait un aal2 déjà acquis et bouclerait.
+      // `reauthentificationTotp` reste `true`, inchangé : ce champ est consommé
+      // séparément par les actions sensibles (admin/music/actions.ts), hors du
+      // périmètre de ce correctif.
+      return { autorise: false, motif: motifFinal, reauthentificationTotp: true }
     }
 
     // Autorisation finale : la trace DOIT réussir, sinon fermeture sûre (refus).
